@@ -16,6 +16,7 @@ import * as archive from './archive'
 import * as calc from './calc'
 import * as metadata from './metadata'
 import * as handover from './handover'
+import * as verification from './verification'
 
 export {
   zone,
@@ -36,6 +37,7 @@ export {
   calc,
   metadata,
   handover,
+  verification,
 }
 
 export { executeAllFlows, crossModuleStats, ALL_FLOWS } from './cross-module'
@@ -60,6 +62,7 @@ const DOMAINS = {
   calc,
   metadata,
   handover,
+  verification,
 }
 
 export function domainFor(key: string) {

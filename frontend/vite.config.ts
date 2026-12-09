@@ -19,6 +19,8 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
+    // 路由级与面板级动态 import 已把非首屏代码全部拆走；关闭预注入减少额外包装。
+    modulePreload: false,
     rollupOptions: { input: { app: 'index.html', desk: 'desk.html' } },
     sourcemap: false,
   },

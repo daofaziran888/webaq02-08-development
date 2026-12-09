@@ -1,10 +1,15 @@
 import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
-import { domainFor } from '@/domain'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
+
+// 领域规则覆盖全部模块，只在真正登记或执行动作时才按需加载，不进首屏包体。
+async function domainFor(key: string) {
+  const domains = await import('@/domain')
+  return domains.domainFor(key)
+}
 
 export function moduleMeta(key: string): ModuleMeta {
   const meta = MODULE_BY_KEY.get(key)
@@ -29,11 +34,16 @@ export function listEntries(key: string, filters: Record<string, string> = {}): 
   return { items: matched, total: matched.length, page: 1, size: matched.length }
 }
 
-export function createEntry(key: string, values: Record<string, string>): ActionResult {
+export async function createEntry(key: string, values: Record<string, string>): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const missing = domainFor(key).validate(values)
-  if (missing.length) {
-    return { ok: false, message: `缺少必填字段：${missing.join('、')}` }
+  const domain = await domainFor(key)
+  const invalid = domain.validate(values)
+  if (invalid.length) {
+    const badField = invalid[0]
+    const message = badField === '截止日期'
+      ? '截止日期不能早于生效日期'
+      : `缺少必填字段：${invalid.filter((field) => field !== '截止日期').join('、')}`
+    return { ok: false, message }
   }
   const rows = listRows(key)
   const id = Math.max(0, ...rows.map((row) => Number(row.id) || 0)) + 1
@@ -48,9 +58,14 @@ export function createEntry(key: string, values: Record<string, string>): Action
   return { ok: true, message: `${meta.entity}已登记` }
 }
 
-export function runAction(key: string, id: number, action: string): ActionResult {
+type GuardedDomain = {
+  guardAction?: (action: string, row: EntryRow) => ActionResult & { basis?: { certificateNo: string; grade: string } } | null
+}
+
+export async function runAction(key: string, id: number, action: string): Promise<ActionResult> {
   const meta = moduleMeta(key)
-  const target = domainFor(key).actionTarget(action)
+  const domain = await domainFor(key)
+  const target = domain.actionTarget(action)
   if (!target) {
     return { ok: false, message: `${meta.entity}没有登记「${action}」这个动作` }
   }
@@ -59,16 +74,26 @@ export function runAction(key: string, id: number, action: string): ActionResult
   if (index < 0) {
     return { ok: false, message: `没有找到编号为 ${id} 的${meta.entity}` }
   }
+  const current = rows[index]
   const hold = meta.hold
   if (hold && action === hold.action) {
-    const link = rows[index][hold.match_field]
+    const link = current[hold.match_field]
     if (!link || listRows(hold.source).some(row => row[hold.match_field] === link && row.status === hold.source_status)) {
       return { ok: false, message: hold.message }
     }
   }
+  // 模块自定义的动作前置核对（检定资格、申报等级等）。
+  const guard = (domain as GuardedDomain).guardAction?.(action, current)
+  if (guard && !guard.ok) {
+    return { ok: false, message: guard.message }
+  }
   const lastStatus = meta.statuses[meta.statuses.length - 1]
   const updated: EntryRow = {
-    ...rows[index],
+    ...current,
+    ...(guard?.basis ? {
+      '采用凭据编号': guard.basis.certificateNo,
+      '采用精度等级': guard.basis.grade,
+    } : {}),
     status: target,
     pending: target !== lastStatus && target !== '已确认',
     abnormal: NEGATIVE_ACTIONS.some((verb) => action.startsWith(verb)),
@@ -79,8 +104,29 @@ export function runAction(key: string, id: number, action: string): ActionResult
   return { ok: true, message: `${meta.entity}已${action}，当前状态「${target}」` }
 }
 
-export function resetModule(key: string): PageResult {
-  resetRows(key)
+/**
+ * 平差经办选定一张检定凭据作为某笔水准观测的确切依据。
+ * 只落定证书编号与等级，不改变观测状态；后续平差/报告都按这张确切证书核对。
+ */
+export async function adoptLevelingBasis(id: number, certificateNo: string): Promise<ActionResult> {
+  const leveling = await import('@/domain/leveling')
+  const rows = listRows('leveling')
+  const index = rows.findIndex((row) => Number(row.id) === id)
+  if (index < 0) {
+    return { ok: false, message: `没有找到编号为 ${id} 的水准观测` }
+  }
+  const result = leveling.adoptBasis(rows[index], certificateNo)
+  if (!result.ok || !result.fields) {
+    return { ok: false, message: result.message }
+  }
+  const next = [...rows]
+  next[index] = { ...rows[index], ...result.fields }
+  saveRows('leveling', next)
+  return { ok: true, message: result.message }
+}
+
+export async function resetModule(key: string): Promise<PageResult> {
+  await resetRows(key)
   return listEntries(key)
 }
 
@@ -100,7 +146,7 @@ export function exportEntries(
   for (const row of filterRows(listRows(key), filters)) {
     lines.push([row.id, ...meta.fields.map((field) => row[field] ?? ''), row.status].map(csvCell).join(','))
   }
-  return { filename: `${meta.key}.csv`, content: `\uFEFF${lines.join('\n')}` }
+  return { filename: `${meta.key}.csv`, content: `﻿${lines.join('\n')}` }
 }
 
 export function downloadEntries(key: string, filters: Record<string, string> = {}): void {

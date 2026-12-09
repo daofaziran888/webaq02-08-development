@@ -6,11 +6,29 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
+        <button
+          v-if="VERIFICATION_MODULES.includes(meta.key)"
+          class="btn"
+          data-testid="open-verification"
+          type="button"
+          @click="toggleVerification"
+        >
+          {{ verificationOpen ? '收起检定核对' : '打开检定核对' }}
+        </button>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
         <button class="btn" data-testid="export" type="button" @click="exportRows">
           导出{{ meta.name }}清单
+        </button>
+        <button
+          v-if="!crossModuleOpen"
+          class="btn"
+          data-testid="open-cross-module"
+          type="button"
+          @click="crossModuleOpen = true"
+        >
+          跨模块分析
         </button>
       </div>
     </header>
@@ -86,40 +104,15 @@
       </form>
     </div>
 
-    <details class="cross-module-panel" data-testid="cross-module-panel" :open="showCrossModule">
-      <summary class="cross-module-toggle" @click.prevent="toggleCrossModule">
-        跨模块数据流分析（{{ relevantFlows.length }} 组关联）
-        <span class="toggle-indicator">{{ showCrossModule ? '收起' : '展开' }}</span>
-      </summary>
-      <div v-if="showCrossModule" class="cross-module-body">
-        <div v-if="relevantFlows.length === 0" class="empty-state">
-          当前模块暂无跨模块数据流关联
-        </div>
-        <div v-for="flow in relevantFlows" :key="flow.id" class="flow-card">
-          <div class="flow-card-header">
-            <h4>{{ flow.name }}</h4>
-            <span class="flow-badge" :class="flow.statusClass">{{ flow.outputCount }} 条输出</span>
-          </div>
-          <p class="flow-desc">{{ flow.description }}</p>
-          <ul class="flow-output-list">
-            <li
-              v-for="(output, oi) in flow.outputs.slice(0, 5)"
-              :key="oi"
-              class="flow-output-item"
-              :class="`status-${output.status}`"
-            >
-              <span class="output-dot"></span>
-              <span class="output-summary">{{ output.summary }}</span>
-              <span class="output-meta">({{ output.sourceModule }}#{{ output.sourceId }} → {{ output.targetModule }}#{{ output.targetId }})</span>
-            </li>
-          </ul>
-          <p v-if="flow.outputs.length > 5" class="flow-more">… 还有 {{ flow.outputs.length - 5 }} 条输出</p>
-        </div>
-        <button class="btn ghost" data-testid="refresh-cross-module" @click="refreshCrossModule">
-          刷新跨模块分析
-        </button>
-      </div>
-    </details>
+    <VerificationPanel
+      v-if="verificationOpen && VERIFICATION_MODULES.includes(meta.key)"
+      :module-key="meta.key"
+      :rows="rows"
+      @reload="reload"
+      @error="errorMessage = $event"
+    />
+
+    <CrossModulePanel v-if="crossModuleOpen" :module-key="meta.key" @close="crossModuleOpen = false" />
 
     <footer class="page-foot">
       <span>共 {{ total }} 条{{ meta.name }}记录</span>
@@ -129,7 +122,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 
 import {
   createEntry,
@@ -138,9 +131,13 @@ import {
   moduleMeta,
   runAction as applyAction,
 } from '@/api/local-service'
+import { seedReady } from '@/data/local-store'
 import type { EntryRow } from '@/data/types'
-import { executeAllFlows } from '@/domain/cross-module'
-import type { CrossModuleFlow } from '@/domain/cross-module'
+
+// 检定核对面板与跨模块分析都按需加载，不进首屏包体。
+const VerificationPanel = defineAsyncComponent(() => import('./VerificationPanel.vue'))
+const CrossModulePanel = defineAsyncComponent(() => import('./CrossModulePanel.vue'))
+const VERIFICATION_MODULES = ['leveling', 'calc', 'report', 'verification']
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
@@ -152,7 +149,12 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
-const showCrossModule = ref(false)
+const verificationOpen = ref(false)
+const crossModuleOpen = ref(false)
+
+function toggleVerification() {
+  verificationOpen.value = !verificationOpen.value
+}
 
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
@@ -168,34 +170,6 @@ const statusSummary = computed(() =>
     count: rows.value.filter((row) => String(row.status) === status).length,
   })),
 )
-
-// ----- 跨模块数据流面板 -----
-const allFlows = ref<CrossModuleFlow[]>([])
-
-function refreshCrossModule() {
-  allFlows.value = executeAllFlows()
-}
-
-const relevantFlows = computed(() => {
-  return allFlows.value
-    .filter(flow => flow.consumer === meta.key || flow.writer === meta.key)
-    .map(flow => ({
-      ...flow,
-      outputCount: flow.outputs.length,
-      statusClass:
-        flow.outputs.every(o => o.status === 'linked') ? 'all-linked'
-        : flow.outputs.some(o => o.status === 'linked') ? 'partial-linked'
-        : 'none-linked',
-    }))
-})
-
-function toggleCrossModule() {
-  showCrossModule.value = !showCrossModule.value
-  if (showCrossModule.value && allFlows.value.length === 0) {
-    refreshCrossModule()
-  }
-}
-// ---------------------------
 
 function resetFilters() {
   filters.value = {}
@@ -257,5 +231,9 @@ async function reload() {
   }
 }
 
-onMounted(reload)
+onMounted(async () => {
+  // 后台播种结束后再读列表，避免首次打开看到空表后又闪一次。
+  await seedReady()
+  await reload()
+})
 </script>

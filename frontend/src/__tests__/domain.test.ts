@@ -7,7 +7,7 @@ import { describe, it, expect, beforeAll } from 'vitest'
 
 // 需要在 window/localStorage 存在时模拟
 // 先导入数据模块确保 seed 可用
-import { listRows, allRows, saveRows } from '../data/local-store'
+import { listRows, allRows, saveRows, ensureSeeded } from '../data/local-store'
 import type { EntryRow } from '../data/types'
 
 // 导入领域服务函数
@@ -29,6 +29,7 @@ import * as report from '../domain/report'
 import * as archive from '../domain/archive'
 import * as metadata from '../domain/metadata'
 import * as handover from '../domain/handover'
+import * as verification from '../domain/verification'
 
 // 跨模块数据流
 import {
@@ -49,7 +50,9 @@ import {
 /* ------------------------------------------------------------------ */
 /* 准备数据：确保 localStorage 有 seed 数据                          */
 /* ------------------------------------------------------------------ */
-beforeAll(() => {
+beforeAll(async () => {
+  // 与应用启动一致：首次使用前完成示例数据播种（种子包按需动态加载）
+  await ensureSeeded()
   // 触发一次 allRows 确保缓存被加载
   allRows()
 })
@@ -59,11 +62,11 @@ beforeAll(() => {
 /* ================================================================== */
 
 describe('数据层: 种子数据加载', () => {
-  it('所有 18 个模块存在种子数据', () => {
+  it('所有 19 个模块存在种子数据', () => {
     const rowsMap = allRows()
     const expectedModules = [
       'zone', 'control', 'leveling', 'traverse', 'detail',
-      'sketch', 'gnss', 'photo', 'instrument', 'monument',
+      'sketch', 'gnss', 'photo', 'instrument', 'verification', 'monument',
       'transform', 'boundary', 'review', 'report', 'archive',
       'calc', 'metadata', 'handover',
     ]
@@ -353,6 +356,175 @@ describe('跨模块数据流', () => {
       expect(o.sourceModule).toBe('handover')
       expect(o.targetModule).toBe('zone')
     }
+  })
+})
+
+/* ================================================================== */
+/* 3.5 检定凭据与资格核对 — 观测当天有效证书规则                     */
+/* ================================================================== */
+
+function rowByNo(module: string, field: string, value: string): EntryRow {
+  const row = listRows(module).find((r) => String(r[field]) === value)
+  expect(row, `${module} 中应存在 ${field}=${value}`).toBeTruthy()
+  return row
+}
+
+describe('检定凭据: 有效期窗口与确认状态', () => {
+  it('只返回已确认且有效期覆盖观测当天的证书', () => {
+    // 10 月 8 日 K2：二级（09-20~10-10）与一级（10-01~10-12）都覆盖
+    const eligible = verification.findEligibleCertificates('K2', '2026-10-08')
+    const nos = eligible.map((c) => c['证书编号']).sort()
+    expect(nos).toEqual(['CERT-2026-1002', 'CERT-2026-1008'])
+    // 待确认且 10-13 才生效的证书不能用于 10-08
+    expect(nos).not.toContain('CERT-2026-1015')
+  })
+
+  it('附近日期但窗口不覆盖观测日的合格证不自动适用', () => {
+    // 10 月 11 日：二级证书 10-10 已截止，只剩一级
+    const at11 = verification.findEligibleCertificates('K2', '2026-10-11').map((c) => c['证书编号'])
+    expect(at11).toEqual(['CERT-2026-1008'])
+    // 10 月 13 日：一级证书 10-12 已截止，待确认的新一轮不能顶用
+    expect(verification.findEligibleCertificates('K2', '2026-10-13')).toEqual([])
+    // 仪器台账 11-16 的检定不回溯到 10-08
+    expect(verification.findEligibleCertificates('K2', '2026-11-16').length).toBe(0)
+  })
+
+  it('未确认证书不具备核对资格；截止日期早于生效日期校验失败', () => {
+    const draft = rowByNo('verification', '证书编号', 'CERT-2026-1201')
+    expect(draft.status).toBe('草稿')
+    expect(verification.findEligibleCertificates('K9', '2026-12-02')).toEqual([])
+    expect(verification.validate({
+      '证书编号': 'X', '仪器编号': 'K9', '精度等级': '二级',
+      '生效日期': '2026-12-02', '截止日期': '2026-12-01',
+    })).toContain('截止日期')
+  })
+})
+
+describe('水准观测: 无当天有效凭据不能确认', () => {
+  it('LEVE-041 无任何凭据，记录观测被拒绝且不会变成已确认', () => {
+    const lev = rowByNo('leveling', '登记编号', 'LEVE-041')
+    const basis = verification.levelingBasis(lev)
+    expect(basis.status).toBe('none')
+    const guard = leveling.guardAction('记录观测', lev)
+    expect(guard?.ok).toBe(false)
+  })
+
+  it('LEVE-042 同时有两张覆盖 10-08 的证书，但未选定前不能确认', () => {
+    const lev = rowByNo('leveling', '登记编号', 'LEVE-042')
+    const basis = verification.levelingBasis(lev)
+    expect(basis.status).toBe('eligible')
+    expect(basis.certificates.map((c) => c['证书编号']).sort())
+      .toEqual(['CERT-2026-1002', 'CERT-2026-1008'])
+    const guard = leveling.guardAction('记录观测', lev)
+    expect(guard?.ok).toBe(false)
+    expect(guard.message).toContain('选定')
+  })
+
+  it('只能采用覆盖观测当天、仪器匹配且已确认的证书', () => {
+    const lev = rowByNo('leveling', '登记编号', 'LEVE-042')
+    // 10-13 才生效且未确认的证书不能采用
+    const bad = leveling.adoptBasis(lev, 'CERT-2026-1015')
+    expect(bad.ok).toBe(false)
+    // 不存在的证书编号
+    expect(leveling.adoptBasis(lev, 'CERT-NOPE').ok).toBe(false)
+  })
+
+  it('采用一级证书落定一级依据，采用二级证书落定二级依据', () => {
+    const first = rowByNo('leveling', '登记编号', 'LEVE-042')
+    const grade1 = leveling.adoptBasis(first, 'CERT-2026-1008')
+    expect(grade1.ok).toBe(true)
+    expect(grade1.fields['采用凭据编号']).toBe('CERT-2026-1008')
+    expect(grade1.fields['采用精度等级']).toBe('一级')
+
+    // 另造一笔同条件观测走二级分支
+    const clone: EntryRow = { ...first, id: 999, '登记编号': 'LEVE-042-T', '采用凭据编号': '', '采用精度等级': '' }
+    const grade2 = leveling.adoptBasis(clone, 'CERT-2026-1002')
+    expect(grade2.ok).toBe(true)
+    expect(grade2.fields['采用精度等级']).toBe('二级')
+  })
+
+  it('LEVE-043 历史办结依据保持不变，续检不改写等级', () => {
+    const lev = rowByNo('leveling', '登记编号', 'LEVE-043')
+    const basis = verification.levelingBasis(lev)
+    expect(basis.status).toBe('settled')
+    expect(basis.grade).toBe('二级')
+    // 已落定后不能更换依据
+    const change = leveling.adoptBasis(lev, 'CERT-2026-1008')
+    expect(change.ok).toBe(false)
+    // 记录观测按当时依据放行
+    expect(leveling.guardAction('记录观测', lev)).toBeNull()
+  })
+})
+
+describe('平差计算: 无凭据观测不得当合格依据', () => {
+  it('CALC-041 关联无凭据观测，执行计算被拒绝', () => {
+    const c = rowByNo('calc', '项目编号', 'CALC-041')
+    const gate = calc.guardAction('执行计算', c)
+    expect(gate?.ok).toBe(false)
+    expect(gate.message).toContain('LEVE-041')
+  })
+
+  it('CALC-042 在观测落定一级证书后才受理，并把等级快照写到平差记录', () => {
+    const c = rowByNo('calc', '项目编号', 'CALC-042')
+    // 受理前：LEVE-042 尚未落定（上一组测试的落定只发生在返回值上，未落盘）
+    const before = calc.guardAction('执行计算', c)
+    expect(before?.ok).toBe(false)
+
+    const lev = rowByNo('leveling', '登记编号', 'LEVE-042')
+    const adopted = leveling.adoptBasis(lev, 'CERT-2026-1008')
+    const rows = listRows('leveling')
+    const idx = rows.findIndex((r) => String(r['登记编号']) === 'LEVE-042')
+    rows[idx] = { ...rows[idx], ...adopted.fields }
+    saveRows('leveling', rows)
+
+    const after = calc.guardAction('执行计算', c)
+    expect(after?.ok).toBe(true)
+    expect(after.basis).toEqual({ certificateNo: 'CERT-2026-1008', grade: '一级' })
+  })
+
+  it('CALC-043 旧平差按当时二级依据回查，串证（日期与等级不一致）被拒绝', () => {
+    const c = rowByNo('calc', '项目编号', 'CALC-043')
+    const gate = calc.guardAction('执行计算', c)
+    expect(gate?.ok).toBe(true)
+    expect(gate.basis.grade).toBe('二级')
+
+    // 篡改落定等级模拟串证：拿一张证书的日期套另一张的等级
+    const rows = listRows('leveling')
+    const idx = rows.findIndex((r) => String(r['登记编号']) === 'LEVE-043')
+    const original = rows[idx]
+    rows[idx] = { ...original, '采用精度等级': '一级' }
+    saveRows('leveling', rows)
+    const tampered = calc.guardAction('执行计算', c)
+    expect(tampered?.ok).toBe(false)
+    expect(tampered.message).toContain('等级不一致')
+    rows[idx] = original
+    saveRows('leveling', rows)
+  })
+})
+
+describe('测绘报告: 申报等级必须与实际采用证书一致', () => {
+  it('采用二级证书的登记不能申报一级', () => {
+    const r = rowByNo('report', '登记编号', 'REPO-043')
+    const linked = report.reportLinkedCalcRows(r)
+    expect(linked.map((c) => c['项目编号'])).toContain('CALC-043')
+    const guard = report.guardAction('提交报告', r)
+    // REPO-043 申报二级，与 CALC-043 落定二级一致 → 放行
+    expect(guard).toBeNull()
+
+    const clone: EntryRow = { ...r, id: 998, '登记编号': 'REPO-043-BAD', '申报等级': '一级' }
+    const blocked = report.guardAction('提交报告', clone)
+    expect(blocked?.ok).toBe(false)
+    expect(blocked.message).toContain('二级')
+  })
+
+  it('未关联已办结平差的报告无依据可核对', () => {
+    const loose: EntryRow = {
+      id: 997, status: '草稿', pending: true, abnormal: false,
+      '项目名称': '无平差项目', '完成日期': '2026-10-21', '提交单位': '测绘一所',
+      '申报等级': '一级', '登记编号': 'REPO-997',
+    }
+    const guard = report.guardAction('提交报告', loose)
+    expect(guard?.ok).toBe(false)
   })
 })
 
